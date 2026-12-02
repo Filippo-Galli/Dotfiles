@@ -103,13 +103,11 @@
         appa = nixpkgs.lib.nixosSystem {
           inherit system;
           specialArgs = { inherit username inputs stateVersion; };
-          modules = shared-modules ++ [
+          modules = [
+            inputs.sops-nix.nixosModules.sops
             inputs.disko.nixosModules.disko
             ./hosts/appa/disko.nix
             ./hosts/appa/configuration.nix
-            {
-              home-manager.users.${username} = import ./hosts/appa/home.nix;
-            }
           ];
         };
 

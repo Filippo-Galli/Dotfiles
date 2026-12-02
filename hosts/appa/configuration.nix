@@ -1,4 +1,6 @@
 {
+  config,
+  lib,
   pkgs,
   inputs,
   stateVersion,
@@ -6,163 +8,135 @@
 }:
 
 let
-  # Replace with this node's real Tailscale IPv4 address after bringing it up.
-  tailscaleIp = "100.94.214.26";
-
-  # Replace with the first Proxmox node's Tailscale IPv4 address.
-  clusterMasterIp = "100.116.74.30";
-
-  clusterName = "pve";
+  lanIf = "enp6s0";
 in
 {
   imports = [
     ./hardware-configuration.nix
 
-    # Tailscale
     ../../programs/tailscale.nix
-
-    # Pulls in services.proxmox-ve.* and the declarative-VM options
-    inputs.proxmox-nixos.nixosModules.proxmox-ve
   ];
+
+  sops = {
+    defaultSopsFile = ./secrets.yaml;
+    defaultSopsFormat = "yaml";
+
+    age.sshKeyPaths = [ "/etc/ssh/ssh_host_ed25519_key" ];
+
+    secrets = {
+      ssh_port = {
+        restartUnits = [ "firewall.service" ];
+      };
+
+      filippo_password = {
+        neededForUsers = true;
+      };
+
+      root_password = {
+        neededForUsers = true;
+      };
+    };
+
+    templates."sshd-port.conf" = {
+      content = ''
+        Port ${config.sops.placeholder.ssh_port}
+      '';
+      restartUnits = [ "sshd.service" ];
+    };
+  };
 
   nix.settings = {
     experimental-features = [
       "nix-command"
       "flakes"
     ];
-
-    substituters = [
-      "https://cache.nixos.org/"
-      "https://cache.saumon.network/proxmox-nixos"
-    ];
-    trusted-public-keys = [
-      "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="
-      "proxmox-nixos:D9RYSWpQQC/msZUWphOY2I5RLH5Dd6yQcaHIuug7dWM="
-    ];
-
-    max-jobs = "auto";
-    cores = 0;
     auto-optimise-store = true;
-
     trusted-users = [
       "root"
       "filippo"
     ];
   };
 
-  # -------------------------------------------------------------------------
-  # Boot
-  # -------------------------------------------------------------------------
+  nix.gc = {
+    automatic = true;
+    dates = "weekly";
+    options = "--delete-older-than 14d";
+  };
+
+  nixpkgs.config.allowUnfree = true;
+
   boot = {
     loader = {
-      systemd-boot.enable = true;
+      systemd-boot = {
+        enable = true;
+        configurationLimit = 10; # keep /boot from filling up
+      };
       efi.canTouchEfiVariables = true;
       timeout = 2;
     };
 
-    kernelParams = [
-      "transparent_hugepage=madvise"
-      "elevator=mq-deadline"
-      "acpi_osi=Linux"
-    ];
+    kernelParams = [ "transparent_hugepage=madvise" ];
 
-    # -------------------------------------------------------------------------
-    # ZFS
-    # -------------------------------------------------------------------------
     supportedFilesystems = [ "zfs" ];
     zfs.forceImportRoot = false;
   };
 
-  hardware.enableAllFirmware = true;
+  hardware.enableRedistributableFirmware = true;
 
-  # -------------------------------------------------------------------------
-  # Networking
-  # -------------------------------------------------------------------------
+  services.zfs = {
+    autoScrub.enable = true;
+    trim.enable = true;
+  };
+
+  services.smartd = {
+    enable = true;
+    autodetect = true;
+  };
+
+  zramSwap.enable = true;
+  services.fwupd.enable = true;
+
   networking = {
     hostName = "appa";
-    useNetworkd = true;
-    # Required by ZFS — must be unique per machine, any 8 hex chars.
     hostId = "609ca65e";
 
-    networkmanager = {
-      enable = false;
-      plugins = with pkgs; [ networkmanager-openconnect ];
-    };
+    useNetworkd = true;
+    useDHCP = false;
 
     firewall = {
       enable = true;
-
-      allowedTCPPorts = [
-        2222
-        8006
-      ];
-
-      # Corosync usually needs UDP 5405 for cluster traffic.
-      allowedUDPPorts = [
-        5405
-      ];
-
-      # Allow Proxmox clustering and SSH/web access on Tailscale specifically.
-      interfaces."tailscale0" = {
-        allowedTCPPorts = [
-          22
-          2222
-          8006
-        ];
-        allowedUDPPorts = [
-          5405
-        ];
-      };
+      extraCommands = ''
+        if [ -s ${lib.escapeShellArg config.sops.secrets.ssh_port.path} ]; then
+          ssh_port="$(${pkgs.coreutils}/bin/tr -d '[:space:]' < ${lib.escapeShellArg config.sops.secrets.ssh_port.path})"
+          case "$ssh_port" in
+            ""|*[!0-9]*)
+              echo "Invalid ssh_port secret value" >&2
+              ;;
+            *)
+              ip46tables -A nixos-fw -i ${lanIf} -p tcp --dport "$ssh_port" -j nixos-fw-accept
+              ;;
+          esac
+        fi
+      '';
     };
   };
 
-  services.zfs.autoScrub.enable = true;
-  services.zfs.trim.enable = true;
-
-  # Make the vmbr0 bridge visible/selectable inside the Proxmox web UI.
-  # Use the Tailscale address for node-to-node cluster communication.
-  services.proxmox-ve = {
-    enable = true;
-    ipAddress = "${tailscaleIp}/32";
-    bridges = [ "vmbr0" ];
+  systemd.services.firewall = lib.mkIf config.sops.useSystemdActivation {
+    after = [ "sops-install-secrets.service" ];
+    wants = [ "sops-install-secrets.service" ];
   };
 
   systemd.network.networks."10-lan" = {
-    matchConfig.Name = [ "enp6s0" ];
-    networkConfig.Bridge = "vmbr0";
-  };
-
-  systemd.network.netdevs."vmbr0".netdevConfig = {
-    Name = "vmbr0";
-    Kind = "bridge";
-  };
-
-  systemd.network.networks."10-lan-bridge" = {
-    matchConfig.Name = "vmbr0";
+    matchConfig.Name = lanIf;
     networkConfig = {
-      IPv6AcceptRA = true;
       DHCP = "ipv4";
+      IPv6AcceptRA = true;
     };
     linkConfig.RequiredForOnline = "routable";
   };
 
-  # Explicit Tailscale enablement so the node has a stable overlay address
-  # for Proxmox cluster communication.
-  services.tailscale = {
-    enable = true;
-    useRoutingFeatures = "client";
-    openFirewall = true;
-  };
+  services.tailscale.useRoutingFeatures = "client";
 
-  # Ensure cluster name resolution works even before DNS is arranged.
-  networking.extraHosts = ''
-    ${clusterMasterIp} pve1
-    ${tailscaleIp} appa
-  '';
-
-  # -------------------------------------------------------------------------
-  # Locale / time
-  # -------------------------------------------------------------------------
   time.timeZone = "Europe/Rome";
 
   i18n.defaultLocale = "en_US.UTF-8";
@@ -180,41 +154,23 @@ in
 
   console.keyMap = "it2";
 
-  # -------------------------------------------------------------------------
-  # SSH
-  # -------------------------------------------------------------------------
   services.openssh = {
     enable = true;
-    ports = [ 2222 ];
+    ports = [ ];
+    openFirewall = false;
+    extraConfig = ''
+      Include ${config.sops.templates."sshd-port.conf".path}
+    '';
     settings = {
       PasswordAuthentication = false;
       KbdInteractiveAuthentication = false;
-      AllowUsers = [
-        "filippo"
-        "root"
-      ];
+      PermitRootLogin = "no";
+      AllowUsers = [ "filippo" ];
+      MaxAuthTries = 3;
+      LoginGraceTime = 20;
     };
   };
 
-  # -------------------------------------------------------------------------
-  # nix-ld
-  # -------------------------------------------------------------------------
-  programs.nix-ld.enable = true;
-  programs.nix-ld.libraries = with pkgs; [
-    stdenv.cc.cc.lib
-    zlib
-    openssl
-    glib
-    util-linux
-    icu
-    libxml2
-    libxslt
-    bzip2
-  ];
-
-  # -------------------------------------------------------------------------
-  # Security
-  # -------------------------------------------------------------------------
   security = {
     sudo = {
       enable = true;
@@ -225,77 +181,61 @@ in
       '';
     };
     apparmor.enable = true;
-    rtkit.enable = true;
   };
 
-  services.fstrim.enable = true;
-  services.fwupd.enable = true;
+  users = {
+    mutableUsers = false;
 
-  # -------------------------------------------------------------------------
-  # Users
-  # -------------------------------------------------------------------------
-  users.users = {
-    filippo = {
-      shell = pkgs.nushell;
-      isNormalUser = true;
-      description = "Filippo Galli";
-      extraGroups = [
-        "networkmanager"
-        "wheel"
-        "bluetooth"
-        "docker"
-      ];
-      initialHashedPassword = "$6$xriIDJykhwJ9bPwB$lZYtWTvKYs/HDY0f1lRQfLJC8qr46RWN5CdrC0ntpcwhQaBeZz0KXan7s4/yemq4UOj9kTB/YnwAEAYGX9y3H";
-      openssh.authorizedKeys.keys = [
-        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIM5999CjpyZ340e8Lz8vV3e8kRtvJFHhoMKAn+vluPOv filippo@appa"
-      ];
-    };
-    root = {
-      shell = pkgs.bashInteractive;
-      initialHashedPassword = "$6$xriIDJykhwJ9bPwB$lZYtWTvKYs/HDY0f1lRQfLJC8qr46RWN5CdrC0ntpcwhQaBeZz0KXan7s4/yemq4UOj9kTB/YnwAEAYGX9y3H";
-      openssh.authorizedKeys.keys = [
-        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIM5999CjpyZ340e8Lz8vV3e8kRtvJFHhoMKAn+vluPOv filippo@appa"
-      ];
+    users = {
+      filippo = {
+        isNormalUser = true;
+        description = "Filippo Galli";
+        extraGroups = [ "wheel" ];
+        hashedPasswordFile = config.sops.secrets.filippo_password.path;
+        openssh.authorizedKeys.keys = [
+          "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIM5999CjpyZ340e8Lz8vV3e8kRtvJFHhoMKAn+vluPOv filippo@appa"
+        ];
+      };
+
+      root = {
+        hashedPasswordFile = config.sops.secrets.root_password.path;
+      };
     };
   };
 
-  nixpkgs.config.allowUnfree = true;
-
-  nixpkgs.overlays = [
-    inputs.proxmox-nixos.overlays.x86_64-linux
-  ];
-
-  # -------------------------------------------------------------------------
-  # Packages / shell
-  # -------------------------------------------------------------------------
   environment.systemPackages = with pkgs; [
-    bashInteractive
     wget
-    vim
     git
-    devenv
     tmux
+    htop
+    nushell
+    sops
+    age
+    ssh-to-age
   ];
-  programs.nushell.enable = true;
 
-  # -------------------------------------------------------------------------
-  # Containers/virtualisation
-  # -------------------------------------------------------------------------
-  virtualisation.containers.enable = true;
-  virtualisation.podman.enable = true;
-
-  environment.sessionVariables = {
-    TERM = "xterm";
+  programs.neovim = {
+    enable = true;
+    defaultEditor = true;
   };
-  environment.variables = {
-    EDITOR = "nvim";
+
+  programs.nix-ld = {
+    enable = true;
+    libraries = with pkgs; [
+      stdenv.cc.cc.lib
+      zlib
+      openssl
+      glib
+      util-linux
+      icu
+      libxml2
+      libxslt
+      bzip2
+    ];
   };
 
   system = {
-    stateVersion = stateVersion;
-    configurationRevision =
-      with inputs.self;
-      if sourceInfo ? dirtyShortRev then sourceInfo.dirtyShortRev else sourceInfo.shortRev;
+    inherit stateVersion;
+    configurationRevision = inputs.self.shortRev or inputs.self.dirtyShortRev or null;
   };
 }
-

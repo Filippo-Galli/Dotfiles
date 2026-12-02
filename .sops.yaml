@@ -9,3 +9,8 @@ creation_rules:
           - *escanor
           - *gyomei
           - *caddy
+  - path_regex: hosts/appa/secrets\.yaml$
+    key_groups:
+      - age:
+          - *escanor
+          - *gyomei
