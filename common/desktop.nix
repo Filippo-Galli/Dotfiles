@@ -222,10 +222,9 @@
       AGE_DIR="$USER_HOME/.config/sops/age"
       AGE_KEY_PATH="$AGE_DIR/keys.txt"
 
-      if [ ! -f "$KEY_PATH" ]; then
-        mkdir -p "$USER_HOME/.ssh"
-        chmod 700 "$USER_HOME/.ssh"
+      install -d -m 700 -o filippo -g users "$USER_HOME/.ssh"
 
+      if [ ! -f "$KEY_PATH" ]; then
         ${pkgs.openssh}/bin/ssh-keygen -t ed25519 -N "" -C "sops@${config.networking.hostName}" -f "$KEY_PATH"
         chown filippo:users "$KEY_PATH" "$KEY_PATH.pub"
         chmod 600 "$KEY_PATH"
@@ -239,10 +238,10 @@
       fi
 
       if [ -f "$KEY_PATH" ]; then
-        mkdir -p "$AGE_DIR"
+        install -d -o filippo -g users "$USER_HOME/.config" "$USER_HOME/.config/sops" "$AGE_DIR"
         chmod 700 "$AGE_DIR"
         ${pkgs.ssh-to-age}/bin/ssh-to-age -private-key -i "$KEY_PATH" > "$AGE_KEY_PATH"
-        chown -R filippo:users "$USER_HOME/.config/sops"
+        chown filippo:users "$AGE_KEY_PATH"
         chmod 600 "$AGE_KEY_PATH"
       fi
     '';
